@@ -1,0 +1,14 @@
+name = "booking-operator-webhook"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Secrets: VERIFY_TOKEN, ACCESS_TOKEN, PHONE_NUMBER_ID, APP_SECRET
+#   npx wrangler secret put VERIFY_TOKEN
+
+# The dedupe table needs D1. Uncomment once the database exists and the token
+# is allowed to create D1 databases.
+# [[d1_databases]]
+# binding = "MESSAGES"
+# database_name = "booking-operator"
+# database_id = "REPLACE_WITH_D1_ID"
