@@ -32,8 +32,9 @@ async function fullFlow(env, chatId, base) {
   await deliver(env, message(base, '/start', chatId));
   await deliver(env, message(base + 1, 'التكييف مش مبرد', chatId));
   await deliver(env, message(base + 2, 'كفر هلال', chatId));
+  await deliver(env, message(base + 3, 'محمد', chatId));
   await deliver(env, {
-    update_id: base + 3,
+    update_id: base + 4,
     callback_query: { id: `cb${base}`, data: 'slot:0', message: { chat: { id: chatId } }, from: { first_name: 'Lead' } },
   });
 }
@@ -75,11 +76,36 @@ test('/start asks the first qualifying question', async () => {
   assert.match(calls[0].body.text, /إيه المشكلة/);
 });
 
-test('the three answers walk the flow to a slot choice', async () => {
+test('the area answer asks for a name, with a skip button', async () => {
   const env = makeEnv();
   await deliver(env, message(1, '/start'));
   await deliver(env, message(2, 'التكييف مش مبرد'));
   await deliver(env, message(3, 'كفر هلال'));
+  const last = calls[calls.length - 1];
+  assert.match(last.body.text, /اسمك إيه/);
+  assert.equal(last.body.reply_markup.inline_keyboard[0][0].callback_data, 'skip:name');
+});
+
+test('a typed name leads on to the two slots', async () => {
+  const env = makeEnv();
+  await deliver(env, message(1, '/start'));
+  await deliver(env, message(2, 'التكييف مش مبرد'));
+  await deliver(env, message(3, 'كفر هلال'));
+  await deliver(env, message(4, 'محمد'));
+  const last = calls[calls.length - 1];
+  assert.match(last.body.text, /الفني ييجي إمتى/);
+  assert.equal(last.body.reply_markup.inline_keyboard.length, 2);
+});
+
+test('skipping the name still offers the two slots', async () => {
+  const env = makeEnv();
+  await deliver(env, message(1, '/start'));
+  await deliver(env, message(2, 'التكييف مش مبرد'));
+  await deliver(env, message(3, 'كفر هلال'));
+  await deliver(env, {
+    update_id: 4,
+    callback_query: { id: 'skipcb', data: 'skip:name', message: { chat: { id: 555 } }, from: { first_name: 'Lead' } },
+  });
   const last = calls[calls.length - 1];
   assert.match(last.body.text, /الفني ييجي إمتى/);
   assert.equal(last.body.reply_markup.inline_keyboard.length, 2);
@@ -90,16 +116,19 @@ test('choosing a slot records a lead and confirms to the lead', async () => {
   await deliver(env, message(1, '/start'));
   await deliver(env, message(2, 'التكييف مش مبرد'));
   await deliver(env, message(3, 'كفر هلال'));
+  await deliver(env, message(4, 'محمد'));
   const conversation = __test.memory.conversations.get('555');
   const label = conversation.data.slots[0].label;
 
   await deliver(env, {
-    update_id: 4,
+    update_id: 5,
     callback_query: { id: 'cb1', data: 'slot:0', message: { chat: { id: 555 } }, from: { first_name: 'Mohamed' } },
   });
 
   assert.equal(__test.memory.leads.length, 1);
   assert.equal(__test.memory.leads[0].status, 'pending_approval');
+  assert.equal(__test.memory.leads[0].name, 'محمد');
+  assert.equal(__test.memory.leads[0].name_source, 'typed');
   assert.equal(__test.memory.leads[0].area, 'كفر هلال');
   assert.equal(__test.memory.leads[0].device, 'التكييف مش مبرد');
   const confirmation = calls.filter((call) => /sendMessage$/.test(call.url)).pop();
@@ -135,6 +164,33 @@ test('owner notices stop at the daily cap but leads are still saved', async () =
   for (let i = 0; i < 7; i += 1) await fullFlow(env, 2000 + i, 300 + i * 10);
   assert.equal(ownerCalls().length, 5);
   assert.equal(__test.memory.leads.length, 7);
+});
+
+test('the owner card carries the name the customer typed', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  assert.equal(__test.memory.leads[0].name, 'محمد');
+  assert.equal(__test.memory.leads[0].name_source, 'typed');
+  assert.match(ownerCalls()[0].body.text, /الاسم: محمد/);
+});
+
+test('a skipped name falls back to the profile name, and the card does not pretend it was typed', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await deliver(env, message(1, '/start', 1002));
+  await deliver(env, message(2, 'التكييف مش مبرد', 1002));
+  await deliver(env, message(3, 'كفر هلال', 1002));
+  await deliver(env, {
+    update_id: 4,
+    callback_query: { id: 'skip1', data: 'skip:name', message: { chat: { id: 1002 } }, from: { first_name: 'Mohamed' } },
+  });
+  await deliver(env, {
+    update_id: 5,
+    callback_query: { id: 'cb5', data: 'slot:0', message: { chat: { id: 1002 } }, from: { first_name: 'Mohamed' } },
+  });
+  assert.equal(__test.memory.leads[0].name, 'Mohamed');
+  assert.equal(__test.memory.leads[0].name_source, 'profile');
+  assert.equal(ownerCalls().length, 1);
+  assert.doesNotMatch(ownerCalls()[0].body.text, /الاسم/);
 });
 
 test('slots are tomorrow, Cairo time, two of them', () => {

@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS leads (
   id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL,
   name TEXT,
+  name_source TEXT,
   device TEXT,
   area TEXT,
   slot TEXT,

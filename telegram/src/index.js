@@ -122,9 +122,19 @@ function d1Store(env) {
     },
     async saveLead(lead) {
       await env.DB.prepare(
-        'INSERT INTO leads (id, chat_id, name, device, area, slot, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO leads (id, chat_id, name, name_source, device, area, slot, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
       )
-        .bind(lead.id, lead.chat_id, lead.name, lead.device, lead.area, lead.slot, lead.status, lead.created_at)
+        .bind(
+          lead.id,
+          lead.chat_id,
+          lead.name,
+          lead.name_source,
+          lead.device,
+          lead.area,
+          lead.slot,
+          lead.status,
+          lead.created_at
+        )
         .run();
     },
     async claimOwnerNotice(lead) {
@@ -176,6 +186,8 @@ const T = {
     'أهلاً بيك في صيانة التكييف 👋\nإيه المشكلة بالظبط؟\nمثال: التكييف مش مبرد / بينقط مية / مش شغال خالص',
   askArea: 'تمام. إنت في أنهي منطقة؟\nمثال: كفر هلال / أشمون / الباجور',
   askSlot: 'آخر حاجة، تحب الفني ييجي إمتى؟',
+  askName: 'تمام. اسمك إيه؟',
+  skipName: 'تخطي',
   needText: 'ابعتلي كلام مكتوب لو سمحت، عشان أقدر أساعدك.',
   done: (slot) => `اتسجل طلبك: ${slot}.\nالفني هيتواصل معاك لتأكيد الميعاد 🙏`,
   cancelled: 'تمام، لغيت الطلب. لو حبيت تبدأ من جديد ابعت /start',
@@ -222,7 +234,9 @@ async function handle(update, env) {
 
   const conversation = await s.get(chatId);
   const state = conversation ? conversation.state : 'device';
-  const data = conversation ? conversation.data || {} : {};
+  const data = { ...(conversation ? conversation.data || {} : {}) };
+  // The profile name is the fallback whenever the customer skips the name question.
+  if (!data.name) data.name = name;
 
   // First contact that did not start with /start still gets the notice.
   if (!conversation) await send(chatId, T.notice, env);
@@ -235,17 +249,20 @@ async function handle(update, env) {
 
   if (state === 'area') {
     const slots = nextSlots();
-    await s.set(chatId, 'slot', { ...data, area: text, slots });
-    await send(chatId, T.askSlot, env, {
-      inline_keyboard: slots.map((slot, index) => [{ text: slot.label, callback_data: `slot:${index}` }]),
-    });
+    await s.set(chatId, 'name', { ...data, area: text, slots });
+    await send(chatId, T.askName, env, { inline_keyboard: [[{ text: T.skipName, callback_data: 'skip:name' }]] });
+    return;
+  }
+
+  if (state === 'name') {
+    const slots = data.slots || nextSlots();
+    await s.set(chatId, 'slot', { ...data, typed_name: text, name_source: 'typed', slots });
+    await send(chatId, T.askSlot, env, slotMarkup(slots));
     return;
   }
 
   if (state === 'slot') {
-    await send(chatId, T.askSlot + '\nاختار من الأزرار فوق، أو ابعت /cancel', env, {
-      inline_keyboard: (data.slots || []).map((slot, index) => [{ text: slot.label, callback_data: `slot:${index}` }]),
-    });
+    await send(chatId, T.askSlot + '\nاختار من الأزرار فوق، أو ابعت /cancel', env, slotMarkup(data.slots));
     return;
   }
 
@@ -258,6 +275,21 @@ async function handleChoice(query, env, s) {
   const chatId = query.message && query.message.chat && query.message.chat.id;
   const dataId = query.data || '';
   if (!chatId) return;
+
+  // The name question is optional: skipping keeps the Telegram profile name.
+  if (dataId === 'skip:name') {
+    const conversation = await s.get(chatId);
+    if (!conversation || conversation.state !== 'name') {
+      await answerCallback(query.id, env);
+      return;
+    }
+    const data = conversation.data || {};
+    const slots = data.slots || nextSlots();
+    await s.set(chatId, 'slot', { ...data, name_source: 'profile', slots });
+    await answerCallback(query.id, env);
+    await send(chatId, T.askSlot, env, slotMarkup(slots));
+    return;
+  }
 
   if (!dataId.startsWith('slot:')) {
     await answerCallback(query.id, env);
@@ -281,7 +313,8 @@ async function handleChoice(query, env, s) {
   const lead = {
     id: `${chatId}-${Date.now()}`,
     chat_id: String(chatId),
-    name: data.name || '',
+    name: data.name_source === 'typed' ? data.typed_name || '' : data.name || '',
+    name_source: data.name_source === 'typed' ? 'typed' : 'profile',
     device: data.device || '',
     area: data.area || '',
     slot: slot.label,
@@ -308,7 +341,7 @@ async function notifyOwner(lead, env, s) {
     `الجهاز: ${lead.device}`,
     `المنطقة: ${lead.area}`,
     `الميعاد: ${lead.slot}`,
-    lead.name ? `الاسم: ${lead.name}` : '',
+    lead.name && lead.name_source === 'typed' ? `الاسم: ${lead.name}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -318,6 +351,12 @@ async function notifyOwner(lead, env, s) {
 }
 
 // Two slots, tomorrow morning and tomorrow afternoon, Cairo wall clock.
+function slotMarkup(slots) {
+  return {
+    inline_keyboard: (slots || []).map((slot, index) => [{ text: slot.label, callback_data: `slot:${index}` }]),
+  };
+}
+
 function nextSlots() {
   const now = cairoWallClock(new Date());
   const out = [];

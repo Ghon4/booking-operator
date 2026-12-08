@@ -1,10 +1,10 @@
 # booking-operator
 
 **Try it: [t.me/booking_operator_bot](https://t.me/booking_operator_bot) and send `/start`.**
-It replies in Egyptian Arabic, asks what the problem is and which area, then offers two
-slots. Twenty seconds, nothing to install.
+It replies in Egyptian Arabic, asks what the problem is, which area, and their name, then
+offers two slots. Twenty seconds, nothing to install.
 
-![The bot asking for the problem, the area, and offering the two slots](docs/demo.png)
+![The bot asking for the problem, the area, the name, and offering the two slots](docs/demo.png)
 
 A booking bot for a small AC maintenance business. A lead writes in, the bot asks what the
 problem is, which area they are in, and offers two slots. When the lead picks one, the
@@ -34,11 +34,15 @@ The flow, all in Egyptian Arabic:
    is a demo, use fictional details, nothing is actually booked, and replies may be stored.
    Then it asks what the problem is.
 2. The lead describes it. The bot asks which area.
-3. The lead answers. The bot offers two buttons: tomorrow at 11:00 and tomorrow at 16:00,
-   Cairo time.
-4. The lead picks one. The request is saved with status `pending_approval` and the lead is
+3. The lead answers. The bot asks for their name in one short line, with a skip button.
+4. If they type a name, that is the name the owner sees. If they skip, the booking still goes
+   through and the owner card leaves the name out. Either way the Telegram profile name is
+   kept as a fallback, and the row records which one it was (`name_source`: `typed` or
+   `profile`) so a profile name is never presented as one the customer typed.
+5. The bot offers two buttons: tomorrow at 11:00 and tomorrow at 16:00, Cairo time.
+6. The lead picks one. The request is saved with status `pending_approval` and the lead is
    told the technician will call to confirm.
-5. If `OWNER_CHAT_ID` is set, the owner gets the request with approve and reject buttons. That
+7. If `OWNER_CHAT_ID` is set, the owner gets the request with approve and reject buttons. That
    message only ever goes to `OWNER_CHAT_ID`. It is never sent to the newest chat, or to the
    chat that just booked.
 
@@ -48,7 +52,8 @@ Storage is D1 database `booking-operator-telegram`, bound as `DB`:
 
 - `updates` holds every Telegram `update_id`, so a retried update is handled once.
 - `conversations` holds the current step and the answers so far for each chat.
-- `leads` holds the finished requests.
+- `leads` holds the finished requests, including whether the name was typed by the customer
+  or fell back to their Telegram profile.
 
 Because the conversation lives in the database and not in the Worker, a deploy or a restart
 does not lose a lead mid conversation.
@@ -106,7 +111,7 @@ What is not built yet:
   the dedupe, so it is handshake only.
 - The app secret on the Worker is a placeholder. The real app secret from the Meta app has
   to replace it, or every signed message POST is rejected with 401.
-- No qualifying flow on WhatsApp. The three-step conversation exists only in the Telegram
+- No qualifying flow on WhatsApp. The four-step conversation exists only in the Telegram
   Worker and has to be ported, along with the slot buttons.
 - No approval buttons for the owner on WhatsApp.
 - No calendar read or write, no prices, no payments.
