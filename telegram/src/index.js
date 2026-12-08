@@ -717,25 +717,69 @@ function slotMarkup(slots) {
 }
 
 function nextSlots() {
-  const now = cairoWallClock(new Date());
   const out = [];
+  const tomorrow = addDays(cairoDateParts(new Date()), 1);
   for (const [hour, label] of [[11, '١١ الصبح'], [16, '٤ بعد الضهر']]) {
-    const day = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-    day.setHours(hour, 0, 0, 0);
+    const instant = cairoInstant(tomorrow, hour);
     out.push({
-      iso: day.toISOString(),
-      label: `${formatDay(day)} — ${label}`,
+      // The real instant for a Cairo wall-clock hour, so the calendar and the
+      // reminders agree with the label whatever timezone the runtime is in.
+      iso: instant.toISOString(),
+      label: `${formatDay(instant)} — ${label}`,
     });
   }
   return out;
 }
 
-function cairoWallClock(date) {
-  return new Date(date.toLocaleString('en-US', { timeZone: 'Africa/Cairo' }));
+function cairoDateParts(date) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(date)
+    .reduce((acc, part) => ({ ...acc, [part.type]: part.value }), {});
+  return { year: Number(parts.year), month: Number(parts.month), day: Number(parts.day) };
 }
 
-function formatDay(date) {
-  return date.toLocaleDateString('ar-EG', { weekday: 'long', day: 'numeric', month: 'long' });
+function addDays({ year, month, day }, days) {
+  const shifted = new Date(Date.UTC(year, month - 1, day + days));
+  return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate() };
+}
+
+function cairoOffsetMinutes(instant) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Africa/Cairo',
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+    .formatToParts(instant)
+    .reduce((acc, part) => ({ ...acc, [part.type]: part.value }), {});
+  const wall = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour) % 24,
+    Number(parts.minute)
+  );
+  return (wall - instant.getTime()) / 60000;
+}
+
+function cairoInstant(day, hour) {
+  const naive = Date.UTC(day.year, day.month - 1, day.day, hour, 0, 0);
+  let instant = new Date(naive - cairoOffsetMinutes(new Date(naive)) * 60000);
+  // Second pass in case the offset changes between the guess and the real instant.
+  instant = new Date(naive - cairoOffsetMinutes(instant) * 60000);
+  return instant;
+}
+
+function formatDay(instant) {
+  return new Intl.DateTimeFormat('ar-EG', {
+    timeZone: 'Africa/Cairo',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+  }).format(instant);
 }
 
 // ---------------------------------------------------------------- telegram api
@@ -782,4 +826,4 @@ function json(value) {
   return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
-export const __test = { nextSlots, cairoWallClock, memory, cleanup, followUps, memoryStore, createCalendarEvent, RETENTION_DAYS };
+export const __test = { nextSlots, cairoInstant, memory, cleanup, followUps, memoryStore, createCalendarEvent, RETENTION_DAYS };

@@ -429,6 +429,16 @@ test('the service account JSON from Google works as-is, and its client_email sig
   assert.equal(payload.scope, 'https://www.googleapis.com/auth/calendar.events');
 });
 
+test('slot times are the real Cairo instants, not the wall clock read as UTC', () => {
+  const slots = __test.nextSlots();
+  const clock = (iso) =>
+    new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false }).format(
+      new Date(iso)
+    );
+  assert.equal(clock(slots[0].iso), '11:00');
+  assert.equal(clock(slots[1].iso), '16:00');
+});
+
 test('slots are tomorrow, Cairo time, two of them', () => {
   const slots = __test.nextSlots();
   assert.equal(slots.length, 2);
