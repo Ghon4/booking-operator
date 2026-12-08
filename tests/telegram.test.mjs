@@ -1,6 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import worker, { __test } from '../telegram/src/index.js';
+
+// A throwaway service account key, only so the JWT signing path runs for real.
+const TEST_SA_KEY = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+}).privateKey;
+const CALENDAR_ID = 'cal-123@group.calendar.google.com';
+
+function calendarEnv(extra = {}) {
+  return makeEnv({
+    OWNER_CHAT_ID: 999,
+    GOOGLE_SA_EMAIL: 'booking-operator@demo.iam.gserviceaccount.com',
+    GOOGLE_SA_KEY: TEST_SA_KEY,
+    GOOGLE_CALENDAR_ID: CALENDAR_ID,
+    ...extra,
+  });
+}
 
 const SECRET = 'hook-secret';
 let calls = [];
@@ -316,6 +335,64 @@ test('an approved lead gets one reminder before its slot', async () => {
 
   const second = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999, FOLLOWUPS: 'on' }), store);
   assert.equal(second.reminded, 0);
+});
+
+test('approving a lead writes the event to the calendar and confirms to the customer', async () => {
+  const env = calendarEnv();
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    const u = String(url);
+    const raw = options && options.body ? String(options.body) : null;
+    seen.push({ url: u, body: raw && raw.startsWith('{') ? JSON.parse(raw) : raw });
+    if (u.includes('oauth2.googleapis.com')) return new Response(JSON.stringify({ access_token: 'tok-1' }), { status: 200 });
+    if (u.includes('/calendar/v3/calendars/')) {
+      return new Response(JSON.stringify({ id: 'evt-1', htmlLink: 'https://calendar.google.com/event?eid=evt-1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  await deliver(env, ownerCallback(200, `approve:${lead.id}`));
+
+  assert.equal(lead.status, 'approved');
+  assert.equal(lead.calendar_event_id, 'evt-1');
+  const insert = seen.find((call) => call.url.includes('/calendar/v3/calendars/'));
+  assert.ok(insert.url.includes(encodeURIComponent(CALENDAR_ID)));
+  assert.match(insert.body.summary, /كفر هلال/);
+  assert.equal(insert.body.start.timeZone, 'Africa/Cairo');
+  assert.match(insert.body.description, /الاسم: محمد/);
+  assert.equal(insert.body.extendedProperties.private.lead_id, lead.id);
+  assert.ok(insert.url.startsWith('https://www.googleapis.com/'));
+
+  const toCustomer = seen.filter((call) => /sendMessage$/.test(call.url) && String(call.body.chat_id) === '1001');
+  assert.match(toCustomer[toCustomer.length - 1].body.text, /اتأكد/);
+  const edited = seen.find((call) => /editMessageText$/.test(call.url));
+  assert.match(edited.body.text, /واتسجل في التقويم/);
+});
+
+test('a failed calendar write still approves the lead, warns on the card, and tells the customer', async () => {
+  const env = calendarEnv();
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    const u = String(url);
+    const raw = options && options.body ? String(options.body) : null;
+    seen.push({ url: u, body: raw && raw.startsWith('{') ? JSON.parse(raw) : raw });
+    if (u.includes('oauth2.googleapis.com')) return new Response(JSON.stringify({ access_token: 'tok-1' }), { status: 200 });
+    if (u.includes('/calendar/v3/calendars/')) return new Response(JSON.stringify({ error: { message: 'no' } }), { status: 403 });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  await deliver(env, ownerCallback(200, `approve:${lead.id}`));
+
+  assert.equal(lead.status, 'approved');
+  assert.equal(lead.calendar_event_id, undefined);
+  const edited = seen.find((call) => /editMessageText$/.test(call.url));
+  assert.match(edited.body.text, /مسجلهوش/);
+  const toCustomer = seen.filter((call) => /sendMessage$/.test(call.url) && String(call.body.chat_id) === '1001');
+  assert.match(toCustomer[toCustomer.length - 1].body.text, /اتأكد/);
 });
 
 test('slots are tomorrow, Cairo time, two of them', () => {

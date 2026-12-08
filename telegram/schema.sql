@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS leads (
   created_at TEXT NOT NULL,
   notified_at TEXT,
   nudged_at TEXT,
-  reminded_at TEXT
+  reminded_at TEXT,
+  calendar_event_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS leads_status ON leads (status, created_at);

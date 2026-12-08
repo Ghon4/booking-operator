@@ -95,6 +95,10 @@ function memoryStore() {
       const lead = memory.leads.find((row) => row.id === String(id));
       if (lead) lead.status = status;
     },
+    async setLeadCalendar(id, eventId) {
+      const lead = memory.leads.find((row) => row.id === String(id));
+      if (lead) lead.calendar_event_id = eventId;
+    },
     async releaseOwnerNotice(id) {
       const lead = memory.leads.find((row) => row.id === String(id));
       if (!lead) return;
@@ -200,6 +204,9 @@ function d1Store(env) {
     },
     async setLeadStatus(id, status) {
       await env.DB.prepare('UPDATE leads SET status = ? WHERE id = ?').bind(status, String(id)).run();
+    },
+    async setLeadCalendar(id, eventId) {
+      await env.DB.prepare('UPDATE leads SET calendar_event_id = ? WHERE id = ?').bind(eventId, String(id)).run();
     },
     async releaseOwnerNotice(id) {
       await env.DB.prepare('UPDATE leads SET notified_at = NULL WHERE id = ?').bind(String(id)).run();
@@ -347,6 +354,7 @@ const T = {
   slotTaken: (slot) => `الميعاد اللي اخترته مش متاح للأسف 🙏\nتحب الفني ييجي ${slot}؟`,
   noOtherSlot: 'الميعاد اللي اخترته مش متاح للأسف 🙏\nهنتواصل معاك نحدد ميعاد تاني.',
   reminder: (slot) => `تذكير: الفني جاي ${slot}.\nلو الميعاد مش مناسب ابعت /cancel`,
+  confirmed: (slot) => `الميعاد اتأكد ✅\n${slot}\nلو محتاج تلغي ابعت /cancel`,
 };
 
 async function handle(update, env) {
@@ -538,20 +546,30 @@ async function decide(dataId, query, env, s) {
   const rejected = action === 'reject';
   await s.setLeadStatus(lead.id, rejected ? 'rejected' : 'approved');
   await answerCallback(query.id, env, rejected ? 'تم الرفض' : 'تمت الموافقة');
-  await settleOwnerCard(query, lead, rejected, env);
   if (rejected) {
+    await settleOwnerCard(query, lead, rejected, env);
     // The owner sent the customer back for another slot, so the next request
     // from this chat has to reach him again despite the one-notice-per-chat cap.
     await s.releaseOwnerNotice(lead.id);
     await offerOtherSlot(lead, env, s);
+    return;
   }
+  // An approval is the booking, so it goes into the calendar before anyone is told.
+  const event = await createCalendarEvent(lead, env);
+  if (event.id) await s.setLeadCalendar(lead.id, event.id);
+  await settleOwnerCard(query, lead, rejected, env, event);
+  await send(lead.chat_id, T.confirmed(lead.slot), env);
 }
 
-async function settleOwnerCard(query, lead, rejected, env) {
+async function settleOwnerCard(query, lead, rejected, env, event) {
   const message = query.message || {};
   const chatId = message.chat && message.chat.id;
   if (!chatId || !message.message_id) return;
-  const text = leadCardText(lead, rejected ? '❌ اترفض' : '✅ اتوافق عليه');
+  let outcome;
+  if (rejected) outcome = '❌ اترفض';
+  else if (event && event.id) outcome = '✅ اتوافق عليه واتسجل في التقويم';
+  else outcome = '✅ اتوافق عليه، بس التقويم مسجلهوش — راجعه بإيدك';
+  const text = leadCardText(lead, outcome);
   await editText(chatId, message.message_id, text, env);
 }
 
@@ -569,6 +587,104 @@ async function offerOtherSlot(lead, env, s) {
   await send(lead.chat_id, T.slotTaken(other.label), env, {
     inline_keyboard: [[{ text: other.label, callback_data: `slot:${otherIndex}` }]],
   });
+}
+
+// ---------------------------------------------------------------- calendar
+
+// A real Calendar API write with a service account key: sign a JWT, trade it for
+// a token, post the event. The key lives in a Worker secret, never in the repo.
+const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+
+async function createCalendarEvent(lead, env) {
+  if (!env.GOOGLE_SA_EMAIL || !env.GOOGLE_SA_KEY || !env.GOOGLE_CALENDAR_ID) {
+    console.log('calendar not configured, approving without an event', lead.id);
+    return { skipped: 'not configured' };
+  }
+  if (!lead.slot_iso) return { failed: 'lead has no slot time' };
+  try {
+    const token = await googleToken(env);
+    if (!token) return { failed: 'no access token' };
+    const start = new Date(lead.slot_iso);
+    const end = new Date(start.getTime() + 60 * 60 * 1000);
+    const body = {
+      summary: `صيانة تكييف — ${lead.area}`,
+      description: [
+        lead.name ? `الاسم: ${lead.name}` : '',
+        `المنطقة: ${lead.area}`,
+        `الجهاز: ${lead.device}`,
+        `الطلب: ${lead.id}`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      start: { dateTime: start.toISOString(), timeZone: 'Africa/Cairo' },
+      end: { dateTime: end.toISOString(), timeZone: 'Africa/Cairo' },
+      extendedProperties: { private: { lead_id: String(lead.id) } },
+    };
+    const response = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(env.GOOGLE_CALENDAR_ID)}/events`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      console.error('calendar insert failed', response.status, data && data.error && data.error.message);
+      return { failed: String(response.status) };
+    }
+    return { id: data.id, html_link: data.htmlLink };
+  } catch (error) {
+    console.error('calendar insert threw', error && error.message);
+    return { failed: 'exception' };
+  }
+}
+
+async function googleToken(env) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64urlString(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claims = b64urlString(
+    JSON.stringify({
+      iss: env.GOOGLE_SA_EMAIL,
+      scope: CALENDAR_SCOPE,
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: now,
+      exp: now + 3600,
+    })
+  );
+  const key = await importPrivateKey(env.GOOGLE_SA_KEY);
+  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(`${header}.${claims}`));
+  const assertion = `${header}.${claims}.${b64urlBytes(new Uint8Array(signature))}`;
+  const response = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    }).toString(),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    console.error('google token failed', response.status, data && data.error);
+    return null;
+  }
+  return data.access_token || null;
+}
+
+async function importPrivateKey(pem) {
+  const body = String(pem).replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  const der = Uint8Array.from(atob(body), (char) => char.charCodeAt(0));
+  return crypto.subtle.importKey('pkcs8', der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+}
+
+function b64urlBytes(bytes) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlString(text) {
+  return b64urlBytes(new TextEncoder().encode(text));
 }
 
 // Two slots, tomorrow morning and tomorrow afternoon, Cairo wall clock.
@@ -644,4 +760,4 @@ function json(value) {
   return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
-export const __test = { nextSlots, cairoWallClock, memory, cleanup, followUps, memoryStore, RETENTION_DAYS };
+export const __test = { nextSlots, cairoWallClock, memory, cleanup, followUps, memoryStore, createCalendarEvent, RETENTION_DAYS };
