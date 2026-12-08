@@ -1,0 +1,15 @@
+name = "booking-operator-telegram"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Secrets: BOT_TOKEN (from BotFather), WEBHOOK_SECRET (registered with setWebhook),
+# OWNER_CHAT_ID (optional: where approval requests go).
+#   npx wrangler secret put BOT_TOKEN
+
+# Conversation state and dedupe live in D1, so a restart keeps the conversation
+# and a repeated update is handled once.
+[[d1_databases]]
+binding = "DB"
+database_name = "booking-operator-telegram"
+database_id = "ba0cd3df-f149-4dc6-9bb9-01ce7be8d241"

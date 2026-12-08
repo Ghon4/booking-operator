@@ -1,0 +1,143 @@
+# booking-operator
+
+An Arabic-first booking bot for a small AC maintenance business. A lead writes in, the bot
+asks what the problem is, which area they are in, and offers two slots. When the lead picks
+one, the request is saved as pending and the owner gets a message with approve and reject
+buttons. Nothing is confirmed to the customer until the owner approves.
+
+Two channels, two separate Workers, no shared code or storage between them:
+
+```
+telegram/   Telegram bot, live today
+worker/     WhatsApp Cloud API webhook, deployed but waiting on the Meta app
+tests/      node --test, no network needed
+```
+
+Telegram went first because Meta's developer signup is blocked by a new-device check on my
+phone and my computer. The WhatsApp Worker is already deployed and answering Meta's
+verification handshake, so the day the app exists nothing has to be rewritten.
+
+## Telegram bot
+
+Bot: `@booking_operator_bot`. Worker: `booking-operator-telegram`.
+
+The flow, all in Egyptian Arabic:
+
+1. The lead sends `/start` (or any message). The bot asks what the problem is.
+2. The lead describes it. The bot asks which area.
+3. The lead answers. The bot offers two buttons: tomorrow at 11:00 and tomorrow at 16:00,
+   Cairo time.
+4. The lead picks one. The request is saved with status `pending_approval` and the lead is
+   told the technician will call to confirm.
+5. If `OWNER_CHAT_ID` is set, the owner gets the request with approve and reject buttons.
+
+`/cancel` clears the conversation.
+
+Storage is D1 database `booking-operator-telegram`, bound as `DB`:
+
+- `updates` holds every Telegram `update_id`, so a retried update is handled once.
+- `conversations` holds the current step and the answers so far for each chat.
+- `leads` holds the finished requests.
+
+Because the conversation lives in the database and not in the Worker, a deploy or a restart
+does not lose a lead mid conversation.
+
+Secrets:
+
+| Name | What it is |
+| --- | --- |
+| `BOT_TOKEN` | The token BotFather gives for the bot |
+| `WEBHOOK_SECRET` | A random string, also passed to `setWebhook`, checked on every POST |
+| `OWNER_CHAT_ID` | Optional. The chat id that receives approval requests |
+
+Deploy:
+
+```
+cd telegram
+npx wrangler d1 execute booking-operator-telegram --remote --file=schema.sql
+npx wrangler deploy
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put WEBHOOK_SECRET
+npx wrangler secret put OWNER_CHAT_ID        # optional
+curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
+  -d "url=https://booking-operator-telegram.<subdomain>.workers.dev/telegram" \
+  -d "secret_token=<WEBHOOK_SECRET>"
+```
+
+Endpoints: `GET /health` reports `storage: d1` or `storage: memory`, and `POST /telegram`
+is the webhook. Every POST must carry `X-Telegram-Bot-Api-Secret-Token`, otherwise 403.
+Without the D1 binding the Worker falls back to in-memory state, which works for a session
+and loses the conversation on restart.
+
+## WhatsApp webhook
+
+Worker: `booking-operator-webhook`. Callback URL:
+`https://booking-operator-webhook.<subdomain>.workers.dev/webhook`
+
+What works today:
+
+- `GET /webhook` answers Meta's verification handshake when `hub.verify_token` matches
+  `VERIFY_TOKEN`, and refuses a wrong token with 403.
+- `POST /webhook` checks `X-Hub-Signature-256` against `APP_SECRET`, answers Meta with 200
+  straight away and does the work afterwards, so a Meta retry cannot become a second
+  booking.
+- Each inbound message is stored once in the `messages` table, keyed by Meta's message id.
+- When `ACCESS_TOKEN` and `PHONE_NUMBER_ID` exist it sends one fixed Arabic acknowledgement
+  back and marks the row as replied.
+
+What is not built yet:
+
+- No D1 database or binding. Until `MESSAGES` is bound the Worker logs a warning and skips
+  the dedupe, so it is handshake only.
+- The app secret on the Worker is a placeholder. The real app secret from the Meta app has
+  to replace it, or every signed message POST is rejected with 401.
+- No qualifying flow on WhatsApp. The three-step conversation exists only in the Telegram
+  Worker and has to be ported, along with the slot buttons.
+- No approval buttons for the owner on WhatsApp.
+- No calendar read or write, no prices, no payments.
+
+Secrets:
+
+| Name | What it is |
+| --- | --- |
+| `VERIFY_TOKEN` | The string typed into Meta's webhook setup |
+| `APP_SECRET` | The Meta app secret, used to verify `X-Hub-Signature-256` |
+| `ACCESS_TOKEN` | A WhatsApp system user token, needed to send |
+| `PHONE_NUMBER_ID` | The WhatsApp phone number id from the app dashboard |
+
+Deploy:
+
+```
+cd worker
+npx wrangler deploy
+npx wrangler secret put VERIFY_TOKEN
+npx wrangler secret put APP_SECRET
+npx wrangler secret put ACCESS_TOKEN        # when the app exists
+npx wrangler secret put PHONE_NUMBER_ID     # when the app exists
+```
+
+When the app exists, create a D1 database, load `worker/schema.sql`, add the
+`[[d1_databases]]` block to `worker/wrangler.toml` with binding `MESSAGES`, and deploy again.
+
+## Tests
+
+```
+npm test
+```
+
+Fourteen tests, no network. Telegram: `/start`, the three answers, slot choice recorded,
+repeated update, non-text message, slot computation, secret check, health. WhatsApp:
+handshake, wrong verify token, bad signature, stored once, repeated message not stored
+twice, deploy without D1.
+
+## Limits on purpose
+
+- Slots come from a fixed policy, not from a calendar. Nothing is read from Google Calendar
+  yet.
+- Approving a request does not create a calendar event yet. The owner approves by message
+  and the request is marked, that is all.
+- No prices, no payments, no discounts. Anything like that stops and goes to the owner.
+- Everything runs on free tiers: Workers free plan, D1 free plan, Telegram bot API.
+
+Secrets stay out of this repo. `.local-secrets` is gitignored and holds the local copies of
+the values above.

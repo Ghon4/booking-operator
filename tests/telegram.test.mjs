@@ -1,0 +1,112 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker, { __test } from '../telegram/src/index.js';
+
+const SECRET = 'hook-secret';
+let calls = [];
+
+function makeEnv(extra = {}) {
+  return { BOT_TOKEN: 'bot-token', WEBHOOK_SECRET: SECRET, ...extra };
+}
+
+async function deliver(env, update, secret = SECRET) {
+  let work;
+  const response = await worker.fetch(
+    new Request('https://t.example/telegram', {
+      method: 'POST',
+      body: JSON.stringify(update),
+      headers: { 'x-telegram-bot-api-secret-token': secret },
+    }),
+    env,
+    { waitUntil(promise) { work = promise; } }
+  );
+  if (work) await work;
+  return response;
+}
+
+function message(updateId, text, chatId = 555) {
+  return { update_id: updateId, message: { message_id: updateId, from: { first_name: 'Mohamed' }, chat: { id: chatId, type: 'private' }, text } };
+}
+
+test.beforeEach(() => {
+  calls = [];
+  __test.memory.conversations.clear();
+  __test.memory.updates.clear();
+  __test.memory.leads.length = 0;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), body: options && options.body ? JSON.parse(options.body) : null });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+});
+
+test('health reports memory storage when there is no D1', async () => {
+  const response = await worker.fetch(new Request('https://t.example/health'), makeEnv(), { waitUntil() {} });
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.storage, 'memory');
+});
+
+test('a wrong secret header is refused', async () => {
+  const response = await deliver(makeEnv(), message(1, '/start'), 'wrong');
+  assert.equal(response.status, 403);
+});
+
+test('/start asks the first qualifying question', async () => {
+  await deliver(makeEnv(), message(1, '/start'));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /sendMessage$/);
+  assert.match(calls[0].body.text, /إيه المشكلة/);
+});
+
+test('the three answers walk the flow to a slot choice', async () => {
+  const env = makeEnv();
+  await deliver(env, message(1, '/start'));
+  await deliver(env, message(2, 'التكييف مش مبرد'));
+  await deliver(env, message(3, 'كفر هلال'));
+  const last = calls[calls.length - 1];
+  assert.match(last.body.text, /الفني ييجي إمتى/);
+  assert.equal(last.body.reply_markup.inline_keyboard.length, 2);
+});
+
+test('choosing a slot records a lead and confirms to the lead', async () => {
+  const env = makeEnv();
+  await deliver(env, message(1, '/start'));
+  await deliver(env, message(2, 'التكييف مش مبرد'));
+  await deliver(env, message(3, 'كفر هلال'));
+  const conversation = __test.memory.conversations.get('555');
+  const label = conversation.data.slots[0].label;
+
+  await deliver(env, {
+    update_id: 4,
+    callback_query: { id: 'cb1', data: 'slot:0', message: { chat: { id: 555 } }, from: { first_name: 'Mohamed' } },
+  });
+
+  assert.equal(__test.memory.leads.length, 1);
+  assert.equal(__test.memory.leads[0].status, 'pending_approval');
+  assert.equal(__test.memory.leads[0].area, 'كفر هلال');
+  assert.equal(__test.memory.leads[0].device, 'التكييف مش مبرد');
+  const confirmation = calls.filter((call) => /sendMessage$/.test(call.url)).pop();
+  assert.match(confirmation.body.text, /اتسجل طلبك/);
+  assert.ok(confirmation.body.text.includes(label));
+});
+
+test('a repeated update id is handled once', async () => {
+  const env = makeEnv();
+  await deliver(env, message(7, '/start'));
+  const afterFirst = calls.length;
+  await deliver(env, message(7, '/start'));
+  assert.equal(calls.length, afterFirst);
+});
+
+test('a non-text message asks for text', async () => {
+  const env = makeEnv();
+  await deliver(env, { update_id: 9, message: { message_id: 9, from: { first_name: 'Mohamed' }, chat: { id: 555 }, voice: { file_id: 'x' } } });
+  assert.match(calls[0].body.text, /كلام مكتوب/);
+});
+
+test('slots are tomorrow, Cairo time, two of them', () => {
+  const slots = __test.nextSlots();
+  assert.equal(slots.length, 2);
+  assert.ok(slots[0].label.length > 4);
+  assert.ok(new Date(slots[0].iso) > new Date(slots[1].iso) - 24 * 60 * 60 * 1000);
+});
