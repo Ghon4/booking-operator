@@ -33,10 +33,14 @@ export default {
 
     const raw = await request.text();
 
-    if (env.APP_SECRET) {
-      const ok = await verifySignature(raw, request.headers.get('x-hub-signature-256'), env.APP_SECRET);
-      if (!ok) return new Response('Bad signature', { status: 401 });
+    // Fail closed: without an app secret nothing can be verified, so nothing is processed.
+    if (!env.APP_SECRET) {
+      console.error('APP_SECRET is not set, refusing webhook traffic');
+      return new Response('Not configured', { status: 503 });
     }
+
+    const ok = await verifySignature(raw, request.headers.get('x-hub-signature-256'), env.APP_SECRET);
+    if (!ok) return new Response('Bad signature', { status: 401 });
 
     let body;
     try {

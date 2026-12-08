@@ -31,6 +31,11 @@ export default {
     ctx.waitUntil(handle(update, env).catch((error) => console.error('handler failed', error && error.message)));
     return new Response('ok', { status: 200 });
   },
+
+  // Daily cron: demo data does not live forever.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(cleanup(env));
+  },
 };
 
 // ---------------------------------------------------------------- storage
@@ -146,9 +151,27 @@ function d1Store(env) {
   };
 }
 
+// ---------------------------------------------------------------- retention
+
+// Demo data does not live forever: a daily cron deletes anything older than this.
+const RETENTION_DAYS = 7;
+
+async function cleanup(env) {
+  if (!env.DB) return { skipped: true };
+  const cutoff = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM conversations WHERE updated_at < ?').bind(cutoff),
+    env.DB.prepare('DELETE FROM leads WHERE created_at < ?').bind(cutoff),
+    env.DB.prepare('DELETE FROM updates WHERE received_at < ?').bind(cutoff),
+  ]);
+  return { cutoff };
+}
+
 // ---------------------------------------------------------------- flow
 
 const T = {
+  notice:
+    'تنبيه سريع: البوت ده تجريبي، اكتب بيانات وهمية، مفيش حجز حقيقي، وردودك ممكن تتخزن.',
   hello:
     'أهلاً بيك في صيانة التكييف 👋\nإيه المشكلة بالظبط؟\nمثال: التكييف مش مبرد / بينقط مية / مش شغال خالص',
   askArea: 'تمام. إنت في أنهي منطقة؟\nمثال: كفر هلال / أشمون / الباجور',
@@ -182,7 +205,7 @@ async function handle(update, env) {
 
   if (text === '/start' || text === '/restart') {
     await s.set(chatId, 'device', { name });
-    await send(chatId, T.hello, env);
+    await send(chatId, `${T.notice}\n\n${T.hello}`, env);
     return;
   }
 
@@ -200,6 +223,9 @@ async function handle(update, env) {
   const conversation = await s.get(chatId);
   const state = conversation ? conversation.state : 'device';
   const data = conversation ? conversation.data || {} : {};
+
+  // First contact that did not start with /start still gets the notice.
+  if (!conversation) await send(chatId, T.notice, env);
 
   if (state === 'device') {
     await s.set(chatId, 'area', { ...data, device: text });
@@ -349,4 +375,4 @@ function json(value) {
   return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
-export const __test = { nextSlots, cairoWallClock, memory };
+export const __test = { nextSlots, cairoWallClock, memory, cleanup, RETENTION_DAYS };

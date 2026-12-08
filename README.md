@@ -30,13 +30,17 @@ Bot: `@booking_operator_bot`. Worker: `booking-operator-telegram`.
 
 The flow, all in Egyptian Arabic:
 
-1. The lead sends `/start` (or any message). The bot asks what the problem is.
+1. The lead sends `/start` (or any message). The bot answers with one short line first: this
+   is a demo, use fictional details, nothing is actually booked, and replies may be stored.
+   Then it asks what the problem is.
 2. The lead describes it. The bot asks which area.
 3. The lead answers. The bot offers two buttons: tomorrow at 11:00 and tomorrow at 16:00,
    Cairo time.
 4. The lead picks one. The request is saved with status `pending_approval` and the lead is
    told the technician will call to confirm.
-5. If `OWNER_CHAT_ID` is set, the owner gets the request with approve and reject buttons.
+5. If `OWNER_CHAT_ID` is set, the owner gets the request with approve and reject buttons. That
+   message only ever goes to `OWNER_CHAT_ID`. It is never sent to the newest chat, or to the
+   chat that just booked.
 
 `/cancel` clears the conversation.
 
@@ -48,6 +52,9 @@ Storage is D1 database `booking-operator-telegram`, bound as `DB`:
 
 Because the conversation lives in the database and not in the Worker, a deploy or a restart
 does not lose a lead mid conversation.
+
+A daily cron (03:00 UTC) deletes everything older than seven days from all three tables, so a
+public demo does not keep a stranger's details around.
 
 Secrets:
 
@@ -87,7 +94,8 @@ What works today:
   `VERIFY_TOKEN`, and refuses a wrong token with 403.
 - `POST /webhook` checks `X-Hub-Signature-256` against `APP_SECRET`, answers Meta with 200
   straight away and does the work afterwards, so a Meta retry cannot become a second
-  booking.
+  booking. It fails closed: with no `APP_SECRET` set it refuses every POST with 503 instead
+  of processing unverified input, and a missing or wrong signature gets 401.
 - Each inbound message is stored once in the `messages` table, keyed by Meta's message id.
 - When `ACCESS_TOKEN` and `PHONE_NUMBER_ID` exist it sends one fixed Arabic acknowledgement
   back and marks the row as replied.
@@ -132,10 +140,11 @@ When the app exists, create a D1 database, load `worker/schema.sql`, add the
 npm test
 ```
 
-Fourteen tests, no network. Telegram: `/start`, the three answers, slot choice recorded,
-repeated update, non-text message, slot computation, secret check, health. WhatsApp:
-handshake, wrong verify token, bad signature, stored once, repeated message not stored
-twice, deploy without D1.
+Nineteen tests, no network. Telegram: `/start`, the demo notice, the three answers, slot
+choice recorded, repeated update, non-text message, slot computation, secret check, owner
+notice caps, retention cleanup, health. WhatsApp: handshake, wrong verify token, bad
+signature, unsigned traffic refused when no secret is set, stored once, repeated message not
+stored twice, deploy without D1.
 
 ## Limits on purpose
 

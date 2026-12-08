@@ -144,3 +144,14 @@ test('a signed message is accepted on a deploy with no D1 binding', async () => 
   assert.equal(response.status, 200);
   await work;
 });
+
+test('unsigned traffic is refused when no app secret is configured', async () => {
+  const env = { VERIFY_TOKEN };
+  const body = payload('wamid.nosecret');
+  const response = await worker.fetch(
+    new Request('https://w.example/webhook', { method: 'POST', body }),
+    env,
+    { waitUntil() {} }
+  );
+  assert.equal(response.status, 503);
+});

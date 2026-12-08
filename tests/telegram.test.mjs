@@ -118,7 +118,8 @@ test('a repeated update id is handled once', async () => {
 test('a non-text message asks for text', async () => {
   const env = makeEnv();
   await deliver(env, { update_id: 9, message: { message_id: 9, from: { first_name: 'Mohamed' }, chat: { id: 555 }, voice: { file_id: 'x' } } });
-  assert.match(calls[0].body.text, /كلام مكتوب/);
+  const last = calls[calls.length - 1];
+  assert.match(last.body.text, /كلام مكتوب/);
 });
 
 test('the owner is told once per chat', async () => {
@@ -141,4 +142,40 @@ test('slots are tomorrow, Cairo time, two of them', () => {
   assert.equal(slots.length, 2);
   assert.ok(slots[0].label.length > 4);
   assert.ok(new Date(slots[0].iso) > new Date(slots[1].iso) - 24 * 60 * 60 * 1000);
+});
+
+test('the first reply carries the demo notice', async () => {
+  await deliver(makeEnv(), message(1, '/start'));
+  const first = calls[0].body.text;
+  assert.match(first, /تجريبي/);
+  assert.match(first, /مفيش حجز حقيقي/);
+  assert.match(first, /تتخزن/);
+});
+
+test('cleanup deletes rows older than the retention window', async () => {
+  const statements = [];
+  const env = {
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            statements.push({ sql, args });
+            return { sql, args };
+          },
+        };
+      },
+      async batch(list) {
+        assert.equal(list.length, 3);
+      },
+    },
+  };
+  const before = Date.now();
+  const result = await __test.cleanup(env);
+  assert.equal(statements.length, 3);
+  for (const statement of statements) {
+    assert.match(statement.sql, /^DELETE FROM (conversations|leads|updates) WHERE/);
+    assert.equal(statement.args[0], result.cutoff);
+  }
+  const expected = before - __test.RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  assert.ok(Math.abs(new Date(result.cutoff).getTime() - expected) < 5000);
 });
