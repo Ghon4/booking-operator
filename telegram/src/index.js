@@ -340,7 +340,7 @@ async function runFollowUps(env) {
 
 const T = {
   notice:
-    'تنبيه سريع: البوت ده تجريبي، اكتب بيانات وهمية، مفيش حجز حقيقي، وردودك ممكن تتخزن.',
+    'تنبيه سريع: البوت ده تجريبي، اكتب بيانات وهمية، المواعيد بتتسجل في تقويم تجريبي، وردودك ممكن تتخزن.',
   hello:
     'أهلاً بيك في صيانة التكييف 👋\nإيه المشكلة بالظبط؟\nمثال: التكييف مش مبرد / بينقط مية / مش شغال خالص',
   askArea: 'تمام. إنت في أنهي منطقة؟\nمثال: كفر هلال / أشمون / الباجور',
@@ -558,6 +558,9 @@ async function decide(dataId, query, env, s) {
   const event = await createCalendarEvent(lead, env);
   if (event.id) await s.setLeadCalendar(lead.id, event.id);
   await settleOwnerCard(query, lead, rejected, env, event);
+  // The cap is there to stop strangers flooding him, not to swallow a second
+  // job from a customer he already accepted, so an approval frees the chat.
+  await s.releaseOwnerNotice(lead.id);
   await send(lead.chat_id, T.confirmed(lead.slot), env);
 }
 

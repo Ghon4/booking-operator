@@ -190,6 +190,21 @@ test('the owner is told once per chat', async () => {
   assert.equal(__test.memory.leads.length, 2);
 });
 
+test("an approval frees the chat, so the same customer's next request still reaches the owner", async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const first = __test.memory.leads[0];
+
+  await deliver(env, ownerCallback(200, `approve:${first.id}`));
+  assert.equal(first.status, 'approved');
+  assert.equal(ownerCalls().length, 1);
+
+  await fullFlow(env, 1001, 300);
+  assert.equal(__test.memory.leads.length, 2);
+  assert.equal(ownerCalls().length, 2, 'the second request from the same chat reaches the owner');
+  assert.match(ownerCalls()[1].body.text, /طلب جديد/);
+});
+
 test('owner notices stop at the daily cap but leads are still saved', async () => {
   const env = makeEnv({ OWNER_CHAT_ID: 999 });
   for (let i = 0; i < 7; i += 1) await fullFlow(env, 2000 + i, 300 + i * 10);
@@ -450,7 +465,7 @@ test('the first reply carries the demo notice', async () => {
   await deliver(makeEnv(), message(1, '/start'));
   const first = calls[0].body.text;
   assert.match(first, /تجريبي/);
-  assert.match(first, /مفيش حجز حقيقي/);
+  assert.match(first, /المواعيد بتتسجل في تقويم تجريبي/);
   assert.match(first, /تتخزن/);
 });
 

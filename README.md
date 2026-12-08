@@ -27,9 +27,9 @@ gone and offered the other one, and the rebooked request confirmed:
 
 ```
 $ npm test
-1..34
-# tests 34
-# pass 34
+1..35
+# tests 35
+# pass 35
 # fail 0
 ```
 
@@ -71,8 +71,8 @@ Bot: `@booking_operator_bot`. Worker: `booking-operator-telegram`.
 The flow, all in Egyptian Arabic:
 
 1. The lead sends `/start` (or any message). The bot answers with one short line first: this
-   is a demo, use fictional details, nothing is actually booked, and replies may be stored.
-   Then it asks what the problem is.
+   is a demo, use fictional details, appointments are written to a demo calendar, and replies
+   may be stored. Then it asks what the problem is.
 2. The lead describes it. The bot asks which area.
 3. The lead answers. The bot asks for their name in one short line, with a skip button.
 4. If they type a name, that is the name the owner sees. If they skip, the booking still goes
@@ -223,12 +223,13 @@ When the app exists, create a D1 database, load `worker/schema.sql`, add the
 npm test
 ```
 
-Thirty-four tests, no network. Telegram: `/start`, the demo notice, the four answers, the typed
+Thirty-five tests, no network. Telegram: `/start`, the demo notice, the four answers, the typed
 name and the skip, the owner card, approve and reject, the alternative slot after a reject, a
 tap from the wrong chat, a lead decided once, the two follow-ups and their cap, slot choice
 recorded, repeated update, non-text message, slot computation, secret check, owner notice
-caps, retention cleanup, health, the calendar event on approve, the calendar failure path, and
-the service account JSON signing a real JWT. WhatsApp: handshake, wrong verify token, bad
+caps, an approval freeing the chat for that customer's next request, retention cleanup, health,
+the calendar event on approve, the calendar failure path, and the service account JSON signing
+a real JWT. WhatsApp: handshake, wrong verify token, bad
 signature, unsigned traffic refused when no secret is set, stored once, repeated message not
 stored twice, deploy without D1.
 
@@ -238,9 +239,9 @@ stored twice, deploy without D1.
   so it can offer a slot that is already taken.
 - Approving writes one event to the `Booking Operator` calendar and nothing else. No other
   calendar is read or written, and nothing else in the Google account is touched.
-- The owner hears about a request at most once per customer chat. After the first one, a
-  repeat customer in the same chat is answered and saved, but their new request is not sent to
-  the owner. A reject releases that limit, so the rebooked request does reach him.
+- The owner hears about a new request at most once per customer chat while that request is
+  waiting, and at most five new leads a day. Approving or rejecting frees the chat, so a
+  customer he has already decided on reaches him again on their next booking.
 - No prices, no payments, no discounts. Anything like that stops and goes to the owner.
 - The owner is told about a new request at most once per chat, and at most five new leads a
   day. Past either limit the lead is still answered and the request is still saved, but no
