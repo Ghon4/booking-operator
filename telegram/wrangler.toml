@@ -7,9 +7,14 @@ workers_dev = true
 # OWNER_CHAT_ID (optional: where approval requests go).
 #   npx wrangler secret put BOT_TOKEN
 
-# Daily cleanup of demo data older than the retention window (see RETENTION_DAYS).
+# Follow-ups (owner nudge, customer reminder) stay off on the public demo.
+# Set FOLLOWUPS to "on" for a real deployment.
+[vars]
+FOLLOWUPS = "off"
+
+# Hourly: retention cleanup plus the follow-ups.
 [triggers]
-crons = ["0 3 * * *"]
+crons = ["0 * * * *"]
 
 # Conversation state and dedupe live in D1, so a restart keeps the conversation
 # and a repeated update is handled once.

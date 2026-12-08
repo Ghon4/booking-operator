@@ -39,6 +39,18 @@ async function fullFlow(env, chatId, base) {
   });
 }
 
+function ownerCallback(updateId, data, messageId = 77, fromId = 999) {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `cb${updateId}`,
+      data,
+      message: { chat: { id: 999 }, message_id: messageId },
+      from: { id: fromId, first_name: 'Owner' },
+    },
+  };
+}
+
 function ownerCalls() {
   return calls.filter((call) => /sendMessage$/.test(call.url) && call.body && String(call.body.chat_id) === '999');
 }
@@ -191,6 +203,119 @@ test('a skipped name falls back to the profile name, and the card does not prete
   assert.equal(__test.memory.leads[0].name_source, 'profile');
   assert.equal(ownerCalls().length, 1);
   assert.doesNotMatch(ownerCalls()[0].body.text, /الاسم/);
+});
+
+test('rejecting a lead tells the customer the slot is gone and offers the other one', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+  const other = __test.memory.conversations.get('1001').data.slots[1].label;
+
+  await deliver(env, ownerCallback(200, `reject:${lead.id}`));
+
+  assert.equal(lead.status, 'rejected');
+  const edited = calls.filter((call) => /editMessageText$/.test(call.url));
+  assert.equal(edited.length, 1);
+  assert.match(edited[0].body.text, /اترفض/);
+  assert.equal(edited[0].body.reply_markup, undefined);
+
+  const toCustomer = calls.filter((call) => /sendMessage$/.test(call.url) && String(call.body.chat_id) === '1001');
+  const last = toCustomer[toCustomer.length - 1];
+  assert.match(last.body.text, /مش متاح/);
+  assert.ok(last.body.text.includes(other));
+  assert.equal(last.body.reply_markup.inline_keyboard[0][0].callback_data, 'slot:1');
+  assert.equal(__test.memory.conversations.get('1001').state, 'slot');
+});
+
+test('the customer can pick the other slot after a reject, and the owner hears about it', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+
+  await deliver(env, ownerCallback(200, `reject:${lead.id}`));
+  await deliver(env, {
+    update_id: 201,
+    callback_query: { id: 'cb201', data: 'slot:1', message: { chat: { id: 1001 } }, from: { first_name: 'Lead' } },
+  });
+
+  assert.equal(__test.memory.leads.length, 2);
+  assert.equal(__test.memory.leads[1].status, 'pending_approval');
+  assert.equal(__test.memory.leads[1].name, 'محمد');
+  assert.equal(ownerCalls().length, 2);
+});
+
+test('a tap from another chat cannot decide a lead', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+
+  await deliver(env, ownerCallback(200, `reject:${lead.id}`, 77, 555));
+
+  assert.equal(lead.status, 'pending_approval');
+  assert.equal(calls.filter((call) => /editMessageText$/.test(call.url)).length, 0);
+});
+
+test('a lead is decided once', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+
+  await deliver(env, ownerCallback(200, `reject:${lead.id}`));
+  await deliver(env, ownerCallback(201, `approve:${lead.id}`));
+
+  assert.equal(lead.status, 'rejected');
+  assert.equal(calls.filter((call) => /editMessageText$/.test(call.url)).length, 1);
+});
+
+test('follow-ups stay off unless they are switched on, and a stale lead nudges the owner once', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+  lead.created_at = new Date(Date.now() - 5 * 3600 * 1000).toISOString();
+  const store = __test.memoryStore();
+
+  const off = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999 }), store);
+  assert.equal(off.skipped, 'off');
+  assert.equal(ownerCalls().length, 1);
+
+  const on = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999, FOLLOWUPS: 'on' }), store);
+  assert.equal(on.nudged, 1);
+  assert.equal(ownerCalls().length, 2);
+  assert.match(ownerCalls()[1].body.text, /لسه مستني/);
+  assert.equal(ownerCalls()[1].body.reply_markup.inline_keyboard[0][1].callback_data, `reject:${lead.id}`);
+
+  const again = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999, FOLLOWUPS: 'on' }), store);
+  assert.equal(again.nudged, 0);
+  assert.equal(ownerCalls().length, 2);
+});
+
+test('the owner nudge stays inside the daily cap', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  __test.memory.leads[0].created_at = new Date(Date.now() - 5 * 3600 * 1000).toISOString();
+  __test.memory.ownerNotices.count = 5;
+
+  const result = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999, FOLLOWUPS: 'on' }), __test.memoryStore());
+
+  assert.equal(result.nudged, 0);
+  assert.equal(ownerCalls().length, 1);
+});
+
+test('an approved lead gets one reminder before its slot', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+  lead.status = 'approved';
+  lead.slot_iso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  const store = __test.memoryStore();
+
+  const first = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999, FOLLOWUPS: 'on' }), store);
+  assert.equal(first.reminded, 1);
+  const toCustomer = calls.filter((call) => /sendMessage$/.test(call.url) && String(call.body.chat_id) === '1001');
+  assert.match(toCustomer[toCustomer.length - 1].body.text, /تذكير/);
+
+  const second = await __test.followUps(makeEnv({ OWNER_CHAT_ID: 999, FOLLOWUPS: 'on' }), store);
+  assert.equal(second.reminded, 0);
 });
 
 test('slots are tomorrow, Cairo time, two of them', () => {

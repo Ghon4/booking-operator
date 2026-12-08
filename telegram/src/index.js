@@ -13,6 +13,16 @@ export default {
       return json({ ok: true, service: 'booking-operator-telegram', storage: env.DB ? 'd1' : 'memory' });
     }
 
+    // Same work the cron does, so a follow-up run can be triggered and checked on
+    // demand. Guarded by the same secret the webhook uses.
+    if (url.pathname === '/followups') {
+      if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+      if (env.WEBHOOK_SECRET && request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      return json(await followUps(env, store(env)));
+    }
+
     if (url.pathname !== '/telegram') return new Response('Not found', { status: 404 });
     if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
 
@@ -32,9 +42,9 @@ export default {
     return new Response('ok', { status: 200 });
   },
 
-  // Daily cron: demo data does not live forever.
+  // Hourly cron: drop demo data past the retention window, then run the follow-ups.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(cleanup(env));
+    ctx.waitUntil(runFollowUps(env));
   },
 };
 
@@ -78,6 +88,19 @@ function memoryStore() {
     async saveLead(lead) {
       memory.leads.push(lead);
     },
+    async getLead(id) {
+      return memory.leads.find((lead) => lead.id === String(id)) || null;
+    },
+    async setLeadStatus(id, status) {
+      const lead = memory.leads.find((row) => row.id === String(id));
+      if (lead) lead.status = status;
+    },
+    async releaseOwnerNotice(id) {
+      const lead = memory.leads.find((row) => row.id === String(id));
+      if (!lead) return;
+      memory.ownerNotices.chats.delete(String(lead.chat_id));
+      if (memory.ownerNotices.count > 0) memory.ownerNotices.count -= 1;
+    },
     async claimOwnerNotice(lead) {
       const today = new Date().toISOString().slice(0, 10);
       if (memory.ownerNotices.day !== today) {
@@ -88,7 +111,40 @@ function memoryStore() {
       if (memory.ownerNotices.count >= DAILY_OWNER_CAP) return false;
       memory.ownerNotices.chats.add(String(lead.chat_id));
       memory.ownerNotices.count += 1;
+      lead.notified_at = new Date().toISOString();
       return true;
+    },
+    async listStalePending(cutoff) {
+      return memory.leads.filter(
+        (lead) => lead.status === 'pending_approval' && lead.created_at <= cutoff && lead.notified_at && !lead.nudged_at
+      );
+    },
+    async claimNudge(leadId) {
+      const today = new Date().toISOString().slice(0, 10);
+      if (memory.ownerNotices.day !== today) {
+        memory.ownerNotices.day = today;
+        memory.ownerNotices.count = 0;
+      }
+      if (memory.ownerNotices.count >= DAILY_OWNER_CAP) return false;
+      const lead = memory.leads.find((row) => row.id === String(leadId));
+      if (!lead || lead.nudged_at) return false;
+      lead.nudged_at = new Date().toISOString();
+      memory.ownerNotices.count += 1;
+      return true;
+    },
+    async listDueReminders(nowIso, soonIso) {
+      return memory.leads.filter(
+        (lead) =>
+          lead.status === 'approved' &&
+          lead.slot_iso &&
+          lead.slot_iso > nowIso &&
+          lead.slot_iso <= soonIso &&
+          !lead.reminded_at
+      );
+    },
+    async markReminded(leadId, at) {
+      const lead = memory.leads.find((row) => row.id === String(leadId));
+      if (lead) lead.reminded_at = at;
     },
     durable: false,
   };
@@ -122,7 +178,7 @@ function d1Store(env) {
     },
     async saveLead(lead) {
       await env.DB.prepare(
-        'INSERT INTO leads (id, chat_id, name, name_source, device, area, slot, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO leads (id, chat_id, name, name_source, device, area, slot, slot_iso, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
       )
         .bind(
           lead.id,
@@ -132,10 +188,21 @@ function d1Store(env) {
           lead.device,
           lead.area,
           lead.slot,
+          lead.slot_iso,
           lead.status,
           lead.created_at
         )
         .run();
+    },
+    async getLead(id) {
+      const row = await env.DB.prepare('SELECT * FROM leads WHERE id = ?').bind(String(id)).first();
+      return row || null;
+    },
+    async setLeadStatus(id, status) {
+      await env.DB.prepare('UPDATE leads SET status = ? WHERE id = ?').bind(status, String(id)).run();
+    },
+    async releaseOwnerNotice(id) {
+      await env.DB.prepare('UPDATE leads SET notified_at = NULL WHERE id = ?').bind(String(id)).run();
     },
     async claimOwnerNotice(lead) {
       const chatId = String(lead.chat_id);
@@ -157,6 +224,36 @@ function d1Store(env) {
         .run();
       return true;
     },
+    async listStalePending(cutoff) {
+      const result = await env.DB.prepare(
+        "SELECT * FROM leads WHERE status = 'pending_approval' AND created_at <= ? AND notified_at IS NOT NULL AND nudged_at IS NULL ORDER BY created_at LIMIT 10"
+      )
+        .bind(cutoff)
+        .all();
+      return result.results || [];
+    },
+    async claimNudge(leadId) {
+      const dayStart = new Date().toISOString().slice(0, 10) + 'T00:00:00.000Z';
+      const row = await env.DB.prepare('SELECT count(*) AS n FROM leads WHERE notified_at >= ? OR nudged_at >= ?')
+        .bind(dayStart, dayStart)
+        .first();
+      if (row && row.n >= DAILY_OWNER_CAP) return false;
+      await env.DB.prepare('UPDATE leads SET nudged_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), String(leadId))
+        .run();
+      return true;
+    },
+    async listDueReminders(nowIso, soonIso) {
+      const result = await env.DB.prepare(
+        "SELECT * FROM leads WHERE status = 'approved' AND slot_iso IS NOT NULL AND slot_iso > ? AND slot_iso <= ? AND reminded_at IS NULL ORDER BY slot_iso LIMIT 10"
+      )
+        .bind(nowIso, soonIso)
+        .all();
+      return result.results || [];
+    },
+    async markReminded(leadId, at) {
+      await env.DB.prepare('UPDATE leads SET reminded_at = ? WHERE id = ?').bind(at, String(leadId)).run();
+    },
     durable: true,
   };
 }
@@ -177,6 +274,61 @@ async function cleanup(env) {
   return { cutoff };
 }
 
+// ---------------------------------------------------------------- follow-ups
+
+// Two nudges that only make sense on a real deployment: the owner is poked when a
+// request sits unanswered, and the customer is reminded before their slot. Both
+// are off unless FOLLOWUPS is "on", so the public demo messages nobody unprompted.
+const NUDGE_AFTER_HOURS = 4;
+const REMIND_WITHIN_HOURS = 3;
+
+async function followUps(env, s) {
+  if (env.FOLLOWUPS !== 'on') return { skipped: 'off' };
+  const now = new Date();
+  const nudged = await nudgeOwner(env, s, now);
+  const reminded = await remindCustomers(env, s, now);
+  return { nudged, reminded };
+}
+
+async function nudgeOwner(env, s, now) {
+  if (!env.OWNER_CHAT_ID) return 0;
+  const cutoff = new Date(now.getTime() - NUDGE_AFTER_HOURS * 3600 * 1000).toISOString();
+  const stale = await s.listStalePending(cutoff);
+  let sent = 0;
+  for (const lead of stale) {
+    // Same daily cap as a new lead: the owner never gets more than DAILY_OWNER_CAP
+    // messages a day out of this bot, nudges included.
+    if (!(await s.claimNudge(lead.id))) break;
+    await send(env.OWNER_CHAT_ID, `لسه مستني ردك على الطلب ده:\n${leadCardText(lead)}`, env, {
+      inline_keyboard: [
+        [
+          { text: 'موافق', callback_data: `approve:${lead.id}` },
+          { text: 'رفض', callback_data: `reject:${lead.id}` },
+        ],
+      ],
+    });
+    sent += 1;
+  }
+  return sent;
+}
+
+async function remindCustomers(env, s, now) {
+  const soon = new Date(now.getTime() + REMIND_WITHIN_HOURS * 3600 * 1000).toISOString();
+  const due = await s.listDueReminders(now.toISOString(), soon);
+  let sent = 0;
+  for (const lead of due) {
+    await s.markReminded(lead.id, now.toISOString());
+    await send(lead.chat_id, T.reminder(lead.slot), env);
+    sent += 1;
+  }
+  return sent;
+}
+
+async function runFollowUps(env) {
+  const result = await cleanup(env).catch((error) => ({ failed: error && error.message }));
+  return { cleanup: result, ...(await followUps(env, store(env))) };
+}
+
 // ---------------------------------------------------------------- flow
 
 const T = {
@@ -192,6 +344,9 @@ const T = {
   done: (slot) => `اتسجل طلبك: ${slot}.\nالفني هيتواصل معاك لتأكيد الميعاد 🙏`,
   cancelled: 'تمام، لغيت الطلب. لو حبيت تبدأ من جديد ابعت /start',
   again: 'لو عايز تبدأ من جديد ابعت /start',
+  slotTaken: (slot) => `الميعاد اللي اخترته مش متاح للأسف 🙏\nتحب الفني ييجي ${slot}؟`,
+  noOtherSlot: 'الميعاد اللي اخترته مش متاح للأسف 🙏\nهنتواصل معاك نحدد ميعاد تاني.',
+  reminder: (slot) => `تذكير: الفني جاي ${slot}.\nلو الميعاد مش مناسب ابعت /cancel`,
 };
 
 async function handle(update, env) {
@@ -276,6 +431,10 @@ async function handleChoice(query, env, s) {
   const dataId = query.data || '';
   if (!chatId) return;
 
+  if (dataId.startsWith('approve:') || dataId.startsWith('reject:')) {
+    return decide(dataId, query, env, s);
+  }
+
   // The name question is optional: skipping keeps the Telegram profile name.
   if (dataId === 'skip:name') {
     const conversation = await s.get(chatId);
@@ -318,6 +477,7 @@ async function handleChoice(query, env, s) {
     device: data.device || '',
     area: data.area || '',
     slot: slot.label,
+    slot_iso: slot.iso,
     status: 'pending_approval',
     created_at: new Date().toISOString(),
   };
@@ -336,17 +496,78 @@ async function notifyOwner(lead, env, s) {
     console.log('owner notice skipped by cap', lead.id);
     return;
   }
-  const text = [
+  await send(env.OWNER_CHAT_ID, leadCardText(lead), env, {
+    inline_keyboard: [[{ text: 'موافق', callback_data: `approve:${lead.id}` }, { text: 'رفض', callback_data: `reject:${lead.id}` }]],
+  });
+}
+
+function leadCardText(lead, outcome) {
+  return [
     'طلب جديد محتاج موافقتك:',
     `الجهاز: ${lead.device}`,
     `المنطقة: ${lead.area}`,
     `الميعاد: ${lead.slot}`,
     lead.name && lead.name_source === 'typed' ? `الاسم: ${lead.name}` : '',
+    outcome || '',
   ]
     .filter(Boolean)
     .join('\n');
-  await send(env.OWNER_CHAT_ID, text, env, {
-    inline_keyboard: [[{ text: 'موافق', callback_data: `approve:${lead.id}` }, { text: 'رفض', callback_data: `reject:${lead.id}` }]],
+}
+
+// ---------------------------------------------------------- owner decision
+
+// Only the owner's own chat may decide: a lead id is guessable, so the sender is
+// checked, not just the callback data. A lead is decided once; the buttons are
+// removed from the card as soon as it is.
+async function decide(dataId, query, env, s) {
+  const [action, leadId] = dataId.split(':');
+  const from = query.from && String(query.from.id);
+  if (!env.OWNER_CHAT_ID || from !== String(env.OWNER_CHAT_ID)) {
+    await answerCallback(query.id, env, 'الأزرار دي لصاحب الشغل بس');
+    return;
+  }
+  const lead = await s.getLead(leadId);
+  if (!lead) {
+    await answerCallback(query.id, env, 'الطلب مش موجود');
+    return;
+  }
+  if (lead.status !== 'pending_approval') {
+    await answerCallback(query.id, env, 'الطلب ده اتحسم قبل كده');
+    return;
+  }
+  const rejected = action === 'reject';
+  await s.setLeadStatus(lead.id, rejected ? 'rejected' : 'approved');
+  await answerCallback(query.id, env, rejected ? 'تم الرفض' : 'تمت الموافقة');
+  await settleOwnerCard(query, lead, rejected, env);
+  if (rejected) {
+    // The owner sent the customer back for another slot, so the next request
+    // from this chat has to reach him again despite the one-notice-per-chat cap.
+    await s.releaseOwnerNotice(lead.id);
+    await offerOtherSlot(lead, env, s);
+  }
+}
+
+async function settleOwnerCard(query, lead, rejected, env) {
+  const message = query.message || {};
+  const chatId = message.chat && message.chat.id;
+  if (!chatId || !message.message_id) return;
+  const text = leadCardText(lead, rejected ? '❌ اترفض' : '✅ اتوافق عليه');
+  await editText(chatId, message.message_id, text, env);
+}
+
+async function offerOtherSlot(lead, env, s) {
+  const conversation = await s.get(lead.chat_id);
+  const data = (conversation && conversation.data) || {};
+  const slots = data.slots || [];
+  const otherIndex = slots.findIndex((slot) => slot.label !== lead.slot);
+  if (otherIndex === -1) {
+    await send(lead.chat_id, T.noOtherSlot, env);
+    return;
+  }
+  const other = slots[otherIndex];
+  await s.set(lead.chat_id, 'slot', data);
+  await send(lead.chat_id, T.slotTaken(other.label), env, {
+    inline_keyboard: [[{ text: other.label, callback_data: `slot:${otherIndex}` }]],
   });
 }
 
@@ -399,6 +620,15 @@ async function send(chatId, text, env, replyMarkup) {
   }
 }
 
+async function editText(chatId, messageId, text, env) {
+  if (!env.BOT_TOKEN) return;
+  await fetch(`${API}/bot${env.BOT_TOKEN}/editMessageText`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, text }),
+  });
+}
+
 async function answerCallback(callbackId, env, text) {
   if (!env.BOT_TOKEN) return;
   const body = { callback_query_id: callbackId };
@@ -414,4 +644,4 @@ function json(value) {
   return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
-export const __test = { nextSlots, cairoWallClock, memory, cleanup, RETENTION_DAYS };
+export const __test = { nextSlots, cairoWallClock, memory, cleanup, followUps, memoryStore, RETENTION_DAYS };
