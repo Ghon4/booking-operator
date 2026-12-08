@@ -1,9 +1,15 @@
 # booking-operator
 
-An Arabic-first booking bot for a small AC maintenance business. A lead writes in, the bot
-asks what the problem is, which area they are in, and offers two slots. When the lead picks
-one, the request is saved as pending and the owner gets a message with approve and reject
-buttons. Nothing is confirmed to the customer until the owner approves.
+**Try it: [t.me/booking_operator_bot](https://t.me/booking_operator_bot) and send `/start`.**
+It replies in Egyptian Arabic, asks what the problem is and which area, then offers two
+slots. Twenty seconds, nothing to install.
+
+![The bot asking for the problem, the area, and offering the two slots](docs/demo.png)
+
+A booking bot for a small AC maintenance business. A lead writes in, the bot asks what the
+problem is, which area they are in, and offers two slots. When the lead picks one, the
+request is saved as pending and the owner gets a message with approve and reject buttons.
+Nothing is confirmed to the customer until the owner approves.
 
 Two channels, two separate Workers, no shared code or storage between them:
 
@@ -14,8 +20,9 @@ tests/      node --test, no network needed
 ```
 
 Telegram went first because Meta's developer signup is blocked by a new-device check on my
-phone and my computer. The WhatsApp Worker is already deployed and answering Meta's
-verification handshake, so the day the app exists nothing has to be rewritten.
+phone and my computer. Only the Telegram side is switched on. The WhatsApp webhook is built
+and documented below, but it answers Meta's verification handshake and nothing more until a
+Meta app exists.
 
 ## Telegram bot
 
@@ -137,6 +144,9 @@ twice, deploy without D1.
 - Approving a request does not create a calendar event yet. The owner approves by message
   and the request is marked, that is all.
 - No prices, no payments, no discounts. Anything like that stops and goes to the owner.
+- The owner is told about a new request at most once per chat, and at most five new leads a
+  day. Past either limit the lead is still answered and the request is still saved, but no
+  message goes to the owner. That keeps a public bot from flooding his Telegram.
 - Everything runs on free tiers: Workers free plan, D1 free plan, Telegram bot API.
 
 Secrets stay out of this repo. `.local-secrets` is gitignored and holds the local copies of

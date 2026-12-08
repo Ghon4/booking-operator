@@ -28,11 +28,28 @@ function message(updateId, text, chatId = 555) {
   return { update_id: updateId, message: { message_id: updateId, from: { first_name: 'Mohamed' }, chat: { id: chatId, type: 'private' }, text } };
 }
 
+async function fullFlow(env, chatId, base) {
+  await deliver(env, message(base, '/start', chatId));
+  await deliver(env, message(base + 1, 'التكييف مش مبرد', chatId));
+  await deliver(env, message(base + 2, 'كفر هلال', chatId));
+  await deliver(env, {
+    update_id: base + 3,
+    callback_query: { id: `cb${base}`, data: 'slot:0', message: { chat: { id: chatId } }, from: { first_name: 'Lead' } },
+  });
+}
+
+function ownerCalls() {
+  return calls.filter((call) => /sendMessage$/.test(call.url) && call.body && String(call.body.chat_id) === '999');
+}
+
 test.beforeEach(() => {
   calls = [];
   __test.memory.conversations.clear();
   __test.memory.updates.clear();
   __test.memory.leads.length = 0;
+  __test.memory.ownerNotices.chats.clear();
+  __test.memory.ownerNotices.count = 0;
+  __test.memory.ownerNotices.day = '';
   globalThis.fetch = async (url, options) => {
     calls.push({ url: String(url), body: options && options.body ? JSON.parse(options.body) : null });
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -102,6 +119,21 @@ test('a non-text message asks for text', async () => {
   const env = makeEnv();
   await deliver(env, { update_id: 9, message: { message_id: 9, from: { first_name: 'Mohamed' }, chat: { id: 555 }, voice: { file_id: 'x' } } });
   assert.match(calls[0].body.text, /كلام مكتوب/);
+});
+
+test('the owner is told once per chat', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  await fullFlow(env, 1001, 100);
+  await fullFlow(env, 1001, 200);
+  assert.equal(ownerCalls().length, 1);
+  assert.equal(__test.memory.leads.length, 2);
+});
+
+test('owner notices stop at the daily cap but leads are still saved', async () => {
+  const env = makeEnv({ OWNER_CHAT_ID: 999 });
+  for (let i = 0; i < 7; i += 1) await fullFlow(env, 2000 + i, 300 + i * 10);
+  assert.equal(ownerCalls().length, 5);
+  assert.equal(__test.memory.leads.length, 7);
 });
 
 test('slots are tomorrow, Cairo time, two of them', () => {

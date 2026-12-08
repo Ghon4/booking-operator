@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS leads (
   area TEXT,
   slot TEXT,
   status TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  notified_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS leads_status ON leads (status, created_at);

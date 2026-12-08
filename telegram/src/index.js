@@ -35,7 +35,18 @@ export default {
 
 // ---------------------------------------------------------------- storage
 
-const memory = { conversations: new Map(), updates: new Set(), leads: [] };
+const memory = {
+  conversations: new Map(),
+  updates: new Set(),
+  leads: [],
+  ownerNotices: { chats: new Set(), day: '', count: 0 },
+};
+
+// A public bot can be messaged by anyone, so the owner's Telegram is protected
+// by two caps: one notice per chat, and a small number of new leads a day.
+// The lead is still answered and the request is still saved; only the owner's
+// notification is skipped once a cap is reached.
+const DAILY_OWNER_CAP = 5;
 
 function store(env) {
   if (!env.DB) return memoryStore();
@@ -61,6 +72,18 @@ function memoryStore() {
     },
     async saveLead(lead) {
       memory.leads.push(lead);
+    },
+    async claimOwnerNotice(lead) {
+      const today = new Date().toISOString().slice(0, 10);
+      if (memory.ownerNotices.day !== today) {
+        memory.ownerNotices.day = today;
+        memory.ownerNotices.count = 0;
+      }
+      if (memory.ownerNotices.chats.has(String(lead.chat_id))) return false;
+      if (memory.ownerNotices.count >= DAILY_OWNER_CAP) return false;
+      memory.ownerNotices.chats.add(String(lead.chat_id));
+      memory.ownerNotices.count += 1;
+      return true;
     },
     durable: false,
   };
@@ -98,6 +121,26 @@ function d1Store(env) {
       )
         .bind(lead.id, lead.chat_id, lead.name, lead.device, lead.area, lead.slot, lead.status, lead.created_at)
         .run();
+    },
+    async claimOwnerNotice(lead) {
+      const chatId = String(lead.chat_id);
+      const already = await env.DB.prepare(
+        'SELECT 1 AS one FROM leads WHERE chat_id = ? AND notified_at IS NOT NULL LIMIT 1'
+      )
+        .bind(chatId)
+        .first();
+      if (already) return false;
+      const dayStart = new Date().toISOString().slice(0, 10) + 'T00:00:00.000Z';
+      const row = await env.DB.prepare(
+        'SELECT count(*) AS n FROM leads WHERE notified_at IS NOT NULL AND notified_at >= ?'
+      )
+        .bind(dayStart)
+        .first();
+      if (row && row.n >= DAILY_OWNER_CAP) return false;
+      await env.DB.prepare('UPDATE leads SET notified_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), lead.id)
+        .run();
+      return true;
     },
     durable: true,
   };
@@ -223,12 +266,17 @@ async function handleChoice(query, env, s) {
   await s.set(chatId, 'done', { ...data, slot: slot.label });
   await answerCallback(query.id, env);
   await send(chatId, T.done(slot.label), env);
-  await notifyOwner(lead, env);
+  await notifyOwner(lead, env, s);
   console.log('lead', JSON.stringify(lead));
 }
 
-async function notifyOwner(lead, env) {
+async function notifyOwner(lead, env, s) {
   if (!env.OWNER_CHAT_ID) return;
+  const allowed = await s.claimOwnerNotice(lead);
+  if (!allowed) {
+    console.log('owner notice skipped by cap', lead.id);
+    return;
+  }
   const text = [
     'طلب جديد محتاج موافقتك:',
     `الجهاز: ${lead.device}`,
