@@ -9,7 +9,47 @@ offers two slots. Twenty seconds, nothing to install.
 A booking bot for a small AC maintenance business. A lead writes in, the bot asks what the
 problem is, which area they are in, and offers two slots. When the lead picks one, the
 request is saved as pending and the owner gets a message with approve and reject buttons.
-Nothing is confirmed to the customer until the owner approves.
+Nothing is confirmed to the customer until the owner approves, and approving writes the
+appointment into a calendar.
+
+## Evidence
+
+**1. The owner card as it arrives**, with approve and reject on it:
+
+<img src="docs/owner-card.png" width="320" alt="The owner card for one request, with the approve and reject buttons under it">
+
+**2. Reject, then the other slot.** The card marked rejected, the customer told the slot is
+gone and offered the other one, and the rebooked request confirmed:
+
+<img src="docs/reject-exchange.png" width="320" alt="A rejected card, the alternative slot offered to the customer, and the rebooked confirmation">
+
+**3. The tests, as the run prints them** (`npm test`, trimmed to the summary):
+
+```
+$ npm test
+1..34
+# tests 34
+# pass 34
+# fail 0
+```
+
+**4. The calendar write, read back from the Calendar API** (trimmed to five fields):
+
+```json
+{
+  "calendar": "be9a7bb193c2326f2c904a3c54c01e9b215e231db03b732283d704767877af8b@group.calendar.google.com",
+  "id": "mqnmen0ii58iuf4789he9e20j8",
+  "summary": "صيانة تكييف — أشمون",
+  "start": "2026-12-09T11:00:00+02:00",
+  "end": "2026-12-09T12:00:00+02:00"
+}
+```
+
+The customer picked the 11:00 slot, and 11:00 Cairo is what the calendar holds.
+
+**5. Still to come:** a screenshot of that event inside Google Calendar, from my phone. The
+block above is what the API returned when I asked it, not a description of what should be
+there.
 
 Two channels, two separate Workers, no shared code or storage between them:
 
@@ -48,8 +88,10 @@ The flow, all in Egyptian Arabic:
 
 What the owner's two buttons do:
 
-- موافق marks the lead `approved` and edits the card in place with the outcome, so the same
-  request cannot be decided twice. Nothing is written to a calendar yet.
+- موافق marks the lead `approved`, writes the appointment into the calendar, and edits the
+  card in place with the outcome, so the same request cannot be decided twice. If the calendar
+  call fails the lead is still approved, the card says the calendar did not take it, and the
+  customer is still told the slot is theirs, so nothing silently disappears.
 - رفض marks it `rejected`, edits the card the same way, and tells the customer in one line that
   the slot is not available, with the other slot as a button. Picking it opens a fresh request
   with the same details, which reaches the owner again.
@@ -57,6 +99,17 @@ What the owner's two buttons do:
   checked, not just the callback data.
 
 `/cancel` clears the conversation.
+
+### Calendar
+
+Approving signs a JWT with the service account key, trades it for a token, and posts the event
+to one dedicated calendar, `Booking Operator`. Its id lives in `GOOGLE_CALENDAR_ID`, and the
+service account is shared that one calendar and nothing else in the Google account. The event
+carries the name, the area, the problem and the lead id, and its id is stored on the lead as
+`calendar_event_id`.
+
+Nothing is read from the calendar: the bot does not check whether a slot is already booked, and
+a deleted or moved event does not change the lead.
 
 Storage is D1 database `booking-operator-telegram`, bound as `DB`:
 
@@ -89,6 +142,8 @@ Secrets:
 | `WEBHOOK_SECRET` | A random string, also passed to `setWebhook`, checked on every POST |
 | `OWNER_CHAT_ID` | Optional. The chat id that receives approval requests |
 | `FOLLOWUPS` | Plain variable, `off` by default. `on` enables the owner nudge and the customer reminder |
+| `GOOGLE_SA_KEY` | The whole service account JSON key, stored as one secret, never in the repo |
+| `GOOGLE_CALENDAR_ID` | The id of the `Booking Operator` calendar the event is written to |
 
 Deploy:
 
@@ -99,6 +154,8 @@ npx wrangler deploy
 npx wrangler secret put BOT_TOKEN
 npx wrangler secret put WEBHOOK_SECRET
 npx wrangler secret put OWNER_CHAT_ID        # optional
+npx wrangler secret put GOOGLE_SA_KEY        # the service account JSON, from the file
+npx wrangler secret put GOOGLE_CALENDAR_ID
 curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
   -d "url=https://booking-operator-telegram.<subdomain>.workers.dev/telegram" \
   -d "secret_token=<WEBHOOK_SECRET>"
@@ -166,20 +223,24 @@ When the app exists, create a D1 database, load `worker/schema.sql`, add the
 npm test
 ```
 
-Thirty tests, no network. Telegram: `/start`, the demo notice, the four answers, the typed
+Thirty-four tests, no network. Telegram: `/start`, the demo notice, the four answers, the typed
 name and the skip, the owner card, approve and reject, the alternative slot after a reject, a
 tap from the wrong chat, a lead decided once, the two follow-ups and their cap, slot choice
 recorded, repeated update, non-text message, slot computation, secret check, owner notice
-caps, retention cleanup, health. WhatsApp: handshake, wrong verify token, bad
+caps, retention cleanup, health, the calendar event on approve, the calendar failure path, and
+the service account JSON signing a real JWT. WhatsApp: handshake, wrong verify token, bad
 signature, unsigned traffic refused when no secret is set, stored once, repeated message not
 stored twice, deploy without D1.
 
 ## Limits on purpose
 
-- Slots come from a fixed policy, not from a calendar. Nothing is read from Google Calendar
-  yet.
-- Approving a request does not create a calendar event yet. The owner approves by message
-  and the request is marked, that is all.
+- Slots come from a fixed policy, not from the calendar. The bot never reads Google Calendar,
+  so it can offer a slot that is already taken.
+- Approving writes one event to the `Booking Operator` calendar and nothing else. No other
+  calendar is read or written, and nothing else in the Google account is touched.
+- The owner hears about a request at most once per customer chat. After the first one, a
+  repeat customer in the same chat is answered and saved, but their new request is not sent to
+  the owner. A reject releases that limit, so the rebooked request does reach him.
 - No prices, no payments, no discounts. Anything like that stops and goes to the owner.
 - The owner is told about a new request at most once per chat, and at most five new leads a
   day. Past either limit the lead is still answered and the request is still saved, but no
