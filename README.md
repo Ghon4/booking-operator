@@ -4,7 +4,7 @@
 It replies in Egyptian Arabic, asks what the problem is, which area, and their name, then
 offers two slots. Twenty seconds, nothing to install.
 
-![The bot asking for the problem, the area, the name, and offering the two slots](docs/demo.png)
+<img src="docs/demo.png" width="320" alt="The bot asking for the problem, the area and the name, offering two slots, and the owner card with the typed name">
 
 A booking bot for a small AC maintenance business. A lead writes in, the bot asks what the
 problem is, which area they are in, and offers two slots. When the lead picks one, the
