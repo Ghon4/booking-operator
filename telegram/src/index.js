@@ -596,13 +596,14 @@ async function offerOtherSlot(lead, env, s) {
 const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
 
 async function createCalendarEvent(lead, env) {
-  if (!env.GOOGLE_SA_EMAIL || !env.GOOGLE_SA_KEY || !env.GOOGLE_CALENDAR_ID) {
+  const account = serviceAccount(env);
+  if (!account || !env.GOOGLE_CALENDAR_ID) {
     console.log('calendar not configured, approving without an event', lead.id);
     return { skipped: 'not configured' };
   }
   if (!lead.slot_iso) return { failed: 'lead has no slot time' };
   try {
-    const token = await googleToken(env);
+    const token = await googleToken(env, account);
     if (!token) return { failed: 'no access token' };
     const start = new Date(lead.slot_iso);
     const end = new Date(start.getTime() + 60 * 60 * 1000);
@@ -640,19 +641,40 @@ async function createCalendarEvent(lead, env) {
   }
 }
 
-async function googleToken(env) {
+// The key can arrive as the service account JSON exactly as Google exports it, or
+// as a bare PEM. The email comes from the JSON when it is there.
+function serviceAccount(env) {
+  const raw = String(env.GOOGLE_SA_KEY || '').trim();
+  if (!raw) return null;
+  let key = raw;
+  let email = env.GOOGLE_SA_EMAIL || '';
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      key = parsed.private_key || '';
+      email = email || parsed.client_email || '';
+    } catch (error) {
+      console.error('service account key is not valid JSON', error && error.message);
+      return null;
+    }
+  }
+  if (!key) return null;
+  return { key, email };
+}
+
+async function googleToken(env, account) {
   const now = Math.floor(Date.now() / 1000);
   const header = b64urlString(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claims = b64urlString(
     JSON.stringify({
-      iss: env.GOOGLE_SA_EMAIL,
+      iss: account.email,
       scope: CALENDAR_SCOPE,
       aud: 'https://oauth2.googleapis.com/token',
       iat: now,
       exp: now + 3600,
     })
   );
-  const key = await importPrivateKey(env.GOOGLE_SA_KEY);
+  const key = await importPrivateKey(account.key);
   const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(`${header}.${claims}`));
   const assertion = `${header}.${claims}.${b64urlBytes(new Uint8Array(signature))}`;
   const response = await fetch('https://oauth2.googleapis.com/token', {

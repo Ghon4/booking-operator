@@ -395,6 +395,40 @@ test('a failed calendar write still approves the lead, warns on the card, and te
   assert.match(toCustomer[toCustomer.length - 1].body.text, /اتأكد/);
 });
 
+test('the service account JSON from Google works as-is, and its client_email signs the JWT', async () => {
+  const env = makeEnv({
+    OWNER_CHAT_ID: 999,
+    GOOGLE_SA_KEY: JSON.stringify({
+      type: 'service_account',
+      client_email: 'json-sa@demo.iam.gserviceaccount.com',
+      private_key: TEST_SA_KEY,
+    }),
+    GOOGLE_CALENDAR_ID: CALENDAR_ID,
+  });
+  await fullFlow(env, 1001, 100);
+  const lead = __test.memory.leads[0];
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    const u = String(url);
+    const raw = options && options.body ? String(options.body) : null;
+    seen.push({ url: u, body: raw && raw.startsWith('{') ? JSON.parse(raw) : raw });
+    if (u.includes('oauth2.googleapis.com')) return new Response(JSON.stringify({ access_token: 'tok-1' }), { status: 200 });
+    if (u.includes('/calendar/v3/calendars/')) {
+      return new Response(JSON.stringify({ id: 'evt-json', htmlLink: 'https://calendar.google.com/event?eid=evt-json' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  await deliver(env, ownerCallback(200, `approve:${lead.id}`));
+
+  assert.equal(lead.calendar_event_id, 'evt-json');
+  const tokenCall = seen.find((call) => call.url.includes('oauth2.googleapis.com'));
+  const assertion = new URLSearchParams(tokenCall.body).get('assertion');
+  const payload = JSON.parse(Buffer.from(assertion.split('.')[1], 'base64url').toString());
+  assert.equal(payload.iss, 'json-sa@demo.iam.gserviceaccount.com');
+  assert.equal(payload.scope, 'https://www.googleapis.com/auth/calendar.events');
+});
+
 test('slots are tomorrow, Cairo time, two of them', () => {
   const slots = __test.nextSlots();
   assert.equal(slots.length, 2);
