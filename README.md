@@ -46,20 +46,40 @@ The flow, all in Egyptian Arabic:
    message only ever goes to `OWNER_CHAT_ID`. It is never sent to the newest chat, or to the
    chat that just booked.
 
+What the owner's two buttons do:
+
+- موافق marks the lead `approved` and edits the card in place with the outcome, so the same
+  request cannot be decided twice. Nothing is written to a calendar yet.
+- رفض marks it `rejected`, edits the card the same way, and tells the customer in one line that
+  the slot is not available, with the other slot as a button. Picking it opens a fresh request
+  with the same details, which reaches the owner again.
+- Only `OWNER_CHAT_ID` can press either button. A lead id is guessable, so the sender is
+  checked, not just the callback data.
+
 `/cancel` clears the conversation.
 
 Storage is D1 database `booking-operator-telegram`, bound as `DB`:
 
 - `updates` holds every Telegram `update_id`, so a retried update is handled once.
 - `conversations` holds the current step and the answers so far for each chat.
-- `leads` holds the finished requests, including whether the name was typed by the customer
-  or fell back to their Telegram profile.
+- `leads` holds the finished requests: the answers, whether the name was typed or came from
+  the Telegram profile, the status (`pending_approval`, `approved`, `rejected`), the slot as
+  text and as an ISO timestamp, and when the owner was notified, nudged or the customer
+  reminded.
 
 Because the conversation lives in the database and not in the Worker, a deploy or a restart
 does not lose a lead mid conversation.
 
-A daily cron (03:00 UTC) deletes everything older than seven days from all three tables, so a
-public demo does not keep a stranger's details around.
+An hourly cron does two jobs. It deletes everything older than seven days from all three
+tables, so a public demo does not keep a stranger's details around. Then it runs the
+follow-ups, which are off unless `FOLLOWUPS` is `on`:
+
+- the owner is nudged once when a request sits four hours unanswered, inside the same daily
+  cap as new leads;
+- the customer gets one reminder three hours before a confirmed slot.
+
+`POST /followups` with the same secret header runs exactly what the cron runs, so a follow-up
+can be triggered and checked without waiting for the top of the hour.
 
 Secrets:
 
@@ -68,6 +88,7 @@ Secrets:
 | `BOT_TOKEN` | The token BotFather gives for the bot |
 | `WEBHOOK_SECRET` | A random string, also passed to `setWebhook`, checked on every POST |
 | `OWNER_CHAT_ID` | Optional. The chat id that receives approval requests |
+| `FOLLOWUPS` | Plain variable, `off` by default. `on` enables the owner nudge and the customer reminder |
 
 Deploy:
 
@@ -145,9 +166,11 @@ When the app exists, create a D1 database, load `worker/schema.sql`, add the
 npm test
 ```
 
-Nineteen tests, no network. Telegram: `/start`, the demo notice, the three answers, slot
-choice recorded, repeated update, non-text message, slot computation, secret check, owner
-notice caps, retention cleanup, health. WhatsApp: handshake, wrong verify token, bad
+Thirty tests, no network. Telegram: `/start`, the demo notice, the four answers, the typed
+name and the skip, the owner card, approve and reject, the alternative slot after a reject, a
+tap from the wrong chat, a lead decided once, the two follow-ups and their cap, slot choice
+recorded, repeated update, non-text message, slot computation, secret check, owner notice
+caps, retention cleanup, health. WhatsApp: handshake, wrong verify token, bad
 signature, unsigned traffic refused when no secret is set, stored once, repeated message not
 stored twice, deploy without D1.
 
