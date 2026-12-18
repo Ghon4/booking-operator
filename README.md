@@ -1,5 +1,6 @@
 # booking-operator
 
+![tests](https://github.com/Ghon4/booking-operator/actions/workflows/tests.yml/badge.svg)
 **Try it: [t.me/booking_operator_bot](https://t.me/booking_operator_bot) and send `/start`.**
 It replies in Egyptian Arabic, asks what the problem is, which area, and their name, then
 offers two slots. Twenty seconds, nothing to install.
